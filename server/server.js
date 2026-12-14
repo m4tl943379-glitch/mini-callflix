@@ -62,6 +62,10 @@ const io = new Server(server, {
 
 const rooms = new Map();
 const ROOM_IDLE_TTL_MS = Number(process.env.ROOM_IDLE_TTL_MS) || 30 * 60 * 1000;
+// A dropped socket (refresh, Wi-Fi blip) usually comes back within seconds.
+// Wait this long before telling the partner "left", so a quick rejoin is silent.
+// An explicit Leave is still announced immediately.
+const PARTNER_LEFT_GRACE_MS = Number(process.env.PARTNER_LEFT_GRACE_MS) || 15000;
 
 const FILM_ACTION_TYPES = new Set(["play", "pause", "seek"]);
 
@@ -92,6 +96,7 @@ function createRoom() {
     guest: null,
     movieUrl: "",
     ready: {},
+    leftTimers: {},
     movieStarted: false,
     seq: 0,
     playback: { playing: false, time: 0, updatedAt: Date.now() }
@@ -285,6 +290,7 @@ app.get("/movie/movie.mp4", proxyMovie);
 io.on("connection", (socket) => {
   socket.on("room:create", ({ name, movieUrl }, ack) => {
     const cleanName = String(name || "Host").trim().slice(0, 30) || "Host";
+    if (socket.data.roomId) handleDisconnect(socket, true); // leave any previous room first
     const roomId = createRoom();
     const room = rooms.get(roomId);
 
@@ -315,21 +321,21 @@ io.on("connection", (socket) => {
       cancelRoomCleanup(id);
       return ack?.({ ok: true, roomId: id, role: existingRole, state: publicState(room) });
     }
+    if (socket.data.roomId && socket.data.roomId !== id) handleDisconnect(socket, true); // was in another room
 
     if (participantCount(room) >= 2) return ack?.({ ok: false, error: "ROOM_FULL" });
 
     const cleanName = String(name || "Guest").trim().slice(0, 30) || "Guest";
 
-    // Auto-rejoin support: a client whose socket dropped and whose previous role
-    // was "host" (asHost=true) is restored into the (empty) host slot. Normal
-    // joins keep the historical behavior and always occupy the guest slot.
-    let role = "guest";
-    if (asHost === true && !room.host) {
-      room.host = { socketId: socket.id, name: cleanName };
-      role = "host";
-    } else {
-      room.guest = { socketId: socket.id, name: cleanName };
-    }
+    // Seat choice: a returning host (asHost=true) gets the free host seat back.
+    // Otherwise take the guest seat, or the host seat when the guest seat is
+    // taken — never overwrite a member who is still in the room.
+    let role;
+    if (asHost === true && !room.host) role = "host";
+    else if (!room.guest) role = "guest";
+    else role = "host";
+    room[role] = { socketId: socket.id, name: cleanName };
+    cancelLeftNotice(room, role);
 
     socket.join(id);
     socket.data.roomId = id;
@@ -505,20 +511,41 @@ function handleDisconnect(socket, explicitLeave) {
   socket.data.roomId = null;
   socket.data.role = null;
 
-  socket.to(roomId).emit("room:participant-left", {
-    name: name || "Participant",
-    role,
-    explicit: explicitLeave,
-    state: publicState(room)
-  });
-
   if (!room.host && !room.guest) {
+    cancelLeftNotice(room, "host");
+    cancelLeftNotice(room, "guest");
     cancelRoomCleanup(roomId);
     rooms.delete(roomId);
     return;
   }
 
+  if (role) {
+    cancelLeftNotice(room, role);
+    const notify = () => {
+      room.leftTimers[role] = null;
+      if (rooms.get(roomId) !== room || room[role]) return; // seat refilled or room gone
+      io.to(roomId).emit("room:participant-left", {
+        name: name || "Participant",
+        role,
+        explicit: explicitLeave,
+        state: publicState(room)
+      });
+    };
+    if (explicitLeave) notify();
+    else {
+      room.leftTimers[role] = setTimeout(notify, PARTNER_LEFT_GRACE_MS);
+      room.leftTimers[role].unref?.();
+    }
+  }
+
   scheduleRoomCleanup(roomId);
+}
+
+function cancelLeftNotice(room, role) {
+  const t = room.leftTimers?.[role];
+  if (!t) return;
+  clearTimeout(t);
+  room.leftTimers[role] = null;
 }
 
 server.listen(PORT, "0.0.0.0", () => {
