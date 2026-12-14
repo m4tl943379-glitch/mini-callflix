@@ -516,6 +516,11 @@ function App() {
     const onJoined = ({ participant, state }) => {
       setRoomState(state);
       setNotice(`${participant.name} joined the room.`);
+      // The partner may be coming back (refresh / network drop): drop any
+      // "partner left" prompt and the old call, then the host rebuilds it.
+      partnerLeftHandledRef.current = false;
+      setPartnerLeftAlert(false);
+      closePeerConnection();
       if (role === "host") startPeer(true);
       applyReady(state?.ready, role);
     };
@@ -699,14 +704,24 @@ function App() {
       if (localVideoOverlay.current) localVideoOverlay.current.srcObject = stream;
       return stream;
     } catch {
-      setNotice("Camera/microphone permission was denied. You can continue with media disabled.");
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: false });
-        localStream.current = stream;
-        return stream;
-      } catch {
-        return null;
+      // Camera refused or missing: still try the microphone alone, then the
+      // camera alone, so the call keeps whatever the device allows.
+      for (const constraints of [{ audio: true }, { video: true }]) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints);
+          localStream.current = stream;
+          if (localVideo.current) localVideo.current.srcObject = stream;
+          if (localVideoOverlay.current) localVideoOverlay.current.srcObject = stream;
+          const hasVideo = stream.getVideoTracks().length > 0;
+          const hasAudio = stream.getAudioTracks().length > 0;
+          setMedia({ cameraEnabled: hasVideo, micEnabled: hasAudio });
+          setNotice(hasVideo ? "Microphone unavailable — camera only." : "Camera unavailable — microphone only.");
+          return stream;
+        } catch {}
       }
+      setMedia({ cameraEnabled: false, micEnabled: false });
+      setNotice("Camera/microphone permission was denied. You can continue with media disabled.");
+      return null;
     }
   }
 
@@ -876,7 +891,10 @@ function App() {
       window.history.replaceState({}, "", `/room/${result.roomId}`);
       applyReady(result.state?.ready, result.role);
       await getLocalMedia();
-      if (result.role === "host") setNotice("Waiting for your friend...");
+      // Joining a room whose host seat was free (the guest is already there)
+      // makes us the host: we place the call.
+      if (result.role === "host" && result.state?.count === 2) startPeer(true);
+      else if (result.role === "host") setNotice("Waiting for your friend...");
     });
   }
 
@@ -1032,7 +1050,7 @@ function toggleReady() {
   function sendMessage(e) {
     e.preventDefault();
     if (!message.trim()) return;
-    sessionFactsRef.current.chats += 1;
+    // Counted in onChat: the server echoes our own message back to us.
     socket.emit("chat:message", { roomId, message });
     setMessage("");
   }
@@ -1132,6 +1150,9 @@ function toggleReady() {
           window.history.replaceState({}, "", `/room/${result.roomId}`);
         }
         console.log("[socket] rejoin succeeded — room:", result.roomId);
+        // The old call can't be resumed from a new socket: start clean.
+        closePeerConnection();
+        setIceInfo("");
         if (result.role === "host" && result.state?.count === 2) {
           console.log("[webrtc] re-establishing call as host (offerer)");
           setTimeout(() => startPeerRef.current?.(true), 60);

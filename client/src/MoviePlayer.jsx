@@ -104,7 +104,6 @@ const MoviePlayer = forwardRef(function MoviePlayer(
   const ytPlayerRef = useRef(null);
   const videoRef = useRef(null);
   const mirrorRef = useRef(false);     // while true, don't re-emit player events
-  const lastSeenTsRef = useRef(0);     // newest peer timestamp applied (staleness guard)
   const lastSeqRef = useRef(0);        // newest server relays seq applied (global ordering, no clock skew)
   const lastSeekAtRef = useRef(0);     // performance.now() when a seek was last applied (heartbeat settle)
   const applySeekRef = useRef({ timer: null, value: null }); // local seek coalescing: latest value wins
@@ -239,14 +238,11 @@ const MoviePlayer = forwardRef(function MoviePlayer(
 
   useEffect(() => {
     if (!io) return;
-    const onAction = ({ type, currentTime, from, timestamp, seq }) => {
+    // Ordering uses the server's seq only: timestamps come from the partner's
+    // clock, which can be skewed (a new partner with a late clock was ignored).
+    const onAction = ({ type, currentTime, from, seq }) => {
       if (soloRef.current) return;
       if (from && selfId && from === selfId) return;
-      const ts = Number(timestamp);
-      if (Number.isFinite(ts) && ts > 0) {
-        if (ts < lastSeenTsRef.current) return;
-        lastSeenTsRef.current = ts;
-      }
       const sq = Number(seq);
       if (Number.isFinite(sq) && sq > 0) {
         if (sq <= lastSeqRef.current) return;
@@ -255,14 +251,9 @@ const MoviePlayer = forwardRef(function MoviePlayer(
       syncProbeRef.current = { remoteTime: Number(currentTime), at: Date.now() };
       applyRemote(type, currentTime);
     };
-    const onSync = ({ currentTime, playing: remotePlaying, from, timestamp, seq }) => {
+    const onSync = ({ currentTime, playing: remotePlaying, from, seq }) => {
       if (soloRef.current) return;
       if (from && selfId && from === selfId) return;
-      const ts = Number(timestamp);
-      if (Number.isFinite(ts) && ts > 0) {
-        if (ts < lastSeenTsRef.current) return;
-        lastSeenTsRef.current = ts;
-      }
       const sq = Number(seq);
       if (Number.isFinite(sq) && sq > 0) {
         if (sq <= lastSeqRef.current) return;
@@ -433,6 +424,9 @@ const MoviePlayer = forwardRef(function MoviePlayer(
   }, [youtubeId, volume, muted]);
 
   function togglePlay() {
+    // A click is always our own intent: never let the 1 s "mirror" window left
+    // by a partner's action swallow it (it would not reach the partner).
+    mirrorRef.current = false;
     if (playingRef.current) doPause();
     else doPlay();
   }
